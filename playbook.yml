@@ -11,6 +11,7 @@
     github_keys_user: ""
     do_reboot: false
     dotfiles_repo: "https://github.com/avetruvio/config.git"
+    k8s_version: "v1.31"
     host_info_dest: "./host-configs"
 
   tasks:
@@ -120,12 +121,6 @@
         enabled: true
         state: started
 
-    - name: Install headless server packages (modes 1 & 2)
-      ansible.builtin.package:
-        name: arp-scan
-        state: present
-      when: install_type | string in ["1", "2"]
-
     - name: Install OpenVPN (modes 2 & 5)
       ansible.builtin.package:
         name: openvpn
@@ -187,6 +182,199 @@
           ansible.builtin.service:
             name: lightdm
             enabled: true
+
+    - name: Prepare and install Kubernetes node (modes 6 & 7)
+      when: install_type | string in ["6", "7"]
+      block:
+        - name: Disable swap immediately
+          ansible.builtin.command: swapoff -a
+          changed_when: false
+
+        - name: Disable swap in /etc/fstab
+          ansible.builtin.replace:
+            path: /etc/fstab
+            regexp: '^([^#].*[[:space:]]swap[[:space:]].*)$'
+            replace: '#\1'
+
+        - name: Configure Kubernetes kernel modules
+          ansible.builtin.copy:
+            dest: /etc/modules-load.d/k8s.conf
+            mode: "0644"
+            content: |
+              overlay
+              br_netfilter
+
+        - name: Load overlay and br_netfilter kernel modules
+          ansible.builtin.command: "modprobe {{ item }}"
+          loop:
+            - overlay
+            - br_netfilter
+          changed_when: false
+          ignore_errors: true
+
+        - name: Configure Kubernetes sysctl parameters
+          ansible.builtin.copy:
+            dest: /etc/sysctl.d/99-kubernetes-cri.conf
+            mode: "0644"
+            content: |
+              net.bridge.bridge-nf-call-iptables  = 1
+              net.bridge.bridge-nf-call-ip6tables = 1
+              net.ipv4.ip_forward                 = 1
+
+        - name: Apply sysctl parameters
+          ansible.builtin.command: sysctl --system
+          changed_when: false
+          ignore_errors: true
+
+        - name: Set SELinux to permissive on RedHat/Fedora
+          ansible.builtin.shell: |
+            if command -v getenforce >/dev/null 2>&1 && [ "$(getenforce)" = "Enforcing" ]; then
+              setenforce 0 || true
+              [ -f /etc/selinux/config ] && sed -i 's/^SELINUX=enforcing$/SELINUX=permissive/' /etc/selinux/config
+            fi
+          changed_when: false
+
+        - name: Install Kubernetes apt prerequisites
+          ansible.builtin.package:
+            name:
+              - apt-transport-https
+              - ca-certificates
+              - gpg
+              - conntrack
+              - socat
+              - ebtables
+              - ethtool
+              - containerd
+            state: present
+          when: ansible_pkg_mgr == "apt"
+
+        - name: Install Kubernetes non-apt prerequisites and containerd
+          ansible.builtin.package:
+            name:
+              - conntrack-tools
+              - socat
+              - ebtables
+              - ethtool
+              - containerd
+            state: present
+          when: ansible_pkg_mgr != "apt"
+
+        - name: Install iproute-tc on RedHat/Fedora
+          ansible.builtin.package:
+            name: iproute-tc
+            state: present
+          when: ansible_pkg_mgr in ["dnf", "yum"]
+
+        - name: Configure containerd with SystemdCgroup enabled
+          ansible.builtin.shell: |
+            mkdir -p /etc/containerd
+            if [ ! -s /etc/containerd/config.toml ]; then
+              containerd config default > /etc/containerd/config.toml
+            fi
+            sed -i 's/SystemdCgroup = false/SystemdCgroup = true/' /etc/containerd/config.toml
+          changed_when: true
+
+        - name: Enable and start containerd
+          ansible.builtin.service:
+            name: containerd
+            enabled: true
+            state: started
+
+        - name: Add Kubernetes apt repository
+          when: ansible_pkg_mgr == "apt"
+          block:
+            - name: Ensure /etc/apt/keyrings exists
+              ansible.builtin.file:
+                path: /etc/apt/keyrings
+                state: directory
+                mode: "0755"
+
+            - name: Download Kubernetes apt GPG key
+              ansible.builtin.shell: |
+                curl -fsSL "https://pkgs.k8s.io/core:/stable:/{{ k8s_version }}/deb/Release.key" \
+                  | gpg --dearmor --yes -o /etc/apt/keyrings/kubernetes-apt-keyring.gpg
+              changed_when: true
+
+            - name: Add Kubernetes apt sources list
+              ansible.builtin.copy:
+                dest: /etc/apt/sources.list.d/kubernetes.list
+                mode: "0644"
+                content: |
+                  deb [signed-by=/etc/apt/keyrings/kubernetes-apt-keyring.gpg] https://pkgs.k8s.io/core:/stable:/{{ k8s_version }}/deb/ /
+
+            - name: Update apt cache for Kubernetes repo
+              ansible.builtin.apt:
+                update_cache: true
+
+        - name: Add Kubernetes rpm repository
+          ansible.builtin.copy:
+            dest: /etc/yum.repos.d/kubernetes.repo
+            mode: "0644"
+            content: |
+              [kubernetes]
+              name=Kubernetes
+              baseurl=https://pkgs.k8s.io/core:/stable:/{{ k8s_version }}/rpm/
+              enabled=1
+              gpgcheck=1
+              gpgkey=https://pkgs.k8s.io/core:/stable:/{{ k8s_version }}/rpm/repodata/repomd.xml.key
+          when: ansible_pkg_mgr in ["dnf", "yum"]
+
+        - name: Install kubelet and kubeadm
+          ansible.builtin.package:
+            name:
+              - kubelet
+              - kubeadm
+            state: present
+
+        - name: Install kubectl on Kubernetes control plane
+          ansible.builtin.package:
+            name: kubectl
+            state: present
+          when: install_type | string == "6"
+
+        - name: Hold Kubernetes packages on apt
+          ansible.builtin.dpkg_selections:
+            name: "{{ item }}"
+            selection: hold
+          loop: "{{ ['kubelet', 'kubeadm'] + (['kubectl'] if install_type | string == '6' else []) }}"
+          when: ansible_pkg_mgr == "apt"
+
+        - name: Enable kubelet service
+          ansible.builtin.service:
+            name: kubelet
+            enabled: true
+
+        - name: Initialize Kubernetes control plane (mode 6)
+          when: install_type | string == "6"
+          block:
+            - name: Run kubeadm init if not already initialized
+              ansible.builtin.command: kubeadm init --pod-network-cidr=10.244.0.0/16
+              args:
+                creates: /etc/kubernetes/admin.conf
+
+            - name: Ensure .kube directory exists for target user
+              ansible.builtin.file:
+                path: "{{ target_home }}/.kube"
+                state: directory
+                owner: "{{ target_user }}"
+                mode: "0755"
+
+            - name: Copy admin.conf to target user kubeconfig
+              ansible.builtin.copy:
+                src: /etc/kubernetes/admin.conf
+                dest: "{{ target_home }}/.kube/config"
+                remote_src: true
+                owner: "{{ target_user }}"
+                mode: "0600"
+
+            - name: Generate and save kubeadm join command to target user home
+              ansible.builtin.shell: |
+                set -eu
+                join_file="{{ target_home }}/k8s-join-command"
+                kubeadm token create --print-join-command > "$join_file"
+                chmod 600 "$join_file"
+                chown "{{ target_user }}:$(id -gn {{ target_user }})" "$join_file"
+              changed_when: true
 
     - name: Install and configure Tailscale
       when: install_tailscale | bool
@@ -315,6 +503,14 @@
         src: "{{ target_home }}/host-ini-info"
         dest: "{{ host_info_dest }}/{{ inventory_hostname }}-host-ini-info"
         flat: true
+
+    - name: Fetch k8s-join-command to the Ansible control machine (mode 6)
+      ansible.builtin.fetch:
+        src: "{{ target_home }}/k8s-join-command"
+        dest: "{{ host_info_dest }}/{{ inventory_hostname }}-k8s-join-command"
+        flat: true
+      when: install_type | string == "6"
+      ignore_errors: true
 
     - name: Reboot system if requested
       ansible.builtin.reboot:

@@ -3,6 +3,7 @@ set -euo pipefail
 
 SCRIPT_PATH="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/$(basename "${BASH_SOURCE[0]}")"
 DOTFILES_REPO="https://github.com/avetruvio/config.git"
+K8S_VERSION="v1.31"
 LOG_FILE="/var/log/basicsetup.log"
 
 # Defaults / CLI state
@@ -21,9 +22,10 @@ Usage: sudo $0 [OPTIONS]
 
 Options:
   -u, --user USER          Target username for dotfiles and host-ini-info
-  -t, --type MODE          Install mode (0-5):
+  -t, --type MODE          Install mode (0-7):
                              0=update only, 1=headless, 2=vpn headless,
-                             3=netbook (i3), 4=desktop (i3), 5=vps
+                             3=netbook (i3), 4=desktop (i3), 5=vps,
+                             6=k8s control plane, 7=k8s worker node
       --tailscale          Install Tailscale
       --no-tailscale       Skip Tailscale installation
       --tailscale-key KEY  Tailscale auth key (implies --tailscale)
@@ -162,11 +164,13 @@ Base (included in all modes):
 
 Role-specific packages:
   0 - Update only:         No extra role-specific packages
-  1 - Headless server:     arp-scan
-  2 - VPN headless server: openvpn, arp-scan
+  1 - Headless server:     Base packages only (no extra role packages)
+  2 - VPN headless server: openvpn
   3 - Netbook (i3):        i3/i3wm, i3lock, lightdm, lightdm-gtk-greeter, cool-retro-term (non-Alpine), picom/compton, xscreensaver
   4 - Desktop (i3):        Same as Netbook (i3 desktop stack)
   5 - VPS:                 openvpn
+  6 - K8s control plane:   Swap off, kernel modules/sysctl, containerd (SystemdCgroup), kubelet, kubeadm, kubectl
+  7 - K8s worker node:     Swap off, kernel modules/sysctl, containerd (SystemdCgroup), kubelet, kubeadm
 =================================
 
 EOF
@@ -192,8 +196,8 @@ prompt_inputs() {
     target_home="$(getent passwd "$target_user" | cut -d: -f6)"
 
     if [ -n "$install_type" ]; then
-        if [[ ! "$install_type" =~ ^[0-5]$ ]]; then
-            echo "Error: invalid install type '$install_type' (expected 0-5)."
+        if [[ ! "$install_type" =~ ^[0-7]$ ]]; then
+            echo "Error: invalid install type '$install_type' (expected 0-7)."
             exit 1
         fi
     elif [ "$non_interactive" = true ]; then
@@ -202,20 +206,22 @@ prompt_inputs() {
         while true; do
             cat <<EOF
 
-Select install type (0-5, or ? for package details):
+Select install type (0-7, or ? for package details):
   0 - Update only (no role-specific packages)
   1 - Headless server
   2 - VPN headless server
   3 - Netbook (i3 desktop)
   4 - Desktop (i3 desktop)
   5 - VPS (OpenVPN)
+  6 - Kubernetes control plane
+  7 - Kubernetes worker node
   ? - Show detailed package list for each selection
 EOF
-            read -r -p "Choice [0-5, ?]: " install_type
+            read -r -p "Choice [0-7, ?]: " install_type
             case "$install_type" in
-                [0-5]) break ;;
+                [0-7]) break ;;
                 \?)    show_install_details ;;
-                *)     echo "Invalid choice '$install_type'. Please enter 0-5 or ?." ;;
+                *)     echo "Invalid choice '$install_type'. Please enter 0-7 or ?." ;;
             esac
         done
     fi
@@ -299,13 +305,144 @@ install_i3_desktop() {
     enable_service lightdm false
 }
 
+install_k8s_node() {
+    local role="$1"
+    local k8s_pkgs=(kubelet kubeadm)
+    [ "$role" = "control-plane" ] && k8s_pkgs+=(kubectl)
+
+    echo "Preparing Kubernetes (${role}) node prerequisites..."
+
+    # 1. Disable swap
+    swapoff -a || true
+    if [ -f /etc/fstab ]; then
+        sed -i -E '/^[^#].*[[:space:]]swap[[:space:]]/s/^/#/' /etc/fstab
+    fi
+
+    # 2. Load required kernel modules
+    cat <<EOF > /etc/modules-load.d/k8s.conf
+overlay
+br_netfilter
+EOF
+    modprobe overlay || true
+    modprobe br_netfilter || true
+
+    # 3. Configure sysctl networking for Kubernetes CRI
+    cat <<EOF > /etc/sysctl.d/99-kubernetes-cri.conf
+net.bridge.bridge-nf-call-iptables  = 1
+net.bridge.bridge-nf-call-ip6tables = 1
+net.ipv4.ip_forward                 = 1
+EOF
+    sysctl --system || true
+
+    # 4. Set SELinux to permissive on RedHat/Fedora if enforcing
+    if command -v getenforce &>/dev/null && [ "$(getenforce)" = "Enforcing" ]; then
+        setenforce 0 || true
+        [ -f /etc/selinux/config ] && sed -i 's/^SELINUX=enforcing$/SELINUX=permissive/' /etc/selinux/config
+    fi
+
+    # 5. Install containerd and networking prerequisites
+    case "$PKG_MGR" in
+        apt)
+            pkg_install apt-transport-https ca-certificates gpg conntrack socat ebtables ethtool containerd
+            ;;
+        dnf|yum)
+            pkg_install conntrack-tools socat ebtables ethtool iproute-tc containerd
+            ;;
+        pacman)
+            pkg_install conntrack-tools socat ebtables ethtool containerd
+            ;;
+        zypper)
+            pkg_install conntrack-tools socat ebtables ethtool containerd
+            ;;
+        apk)
+            pkg_install conntrack-tools socat ebtables ethtool containerd
+            ;;
+    esac
+
+    mkdir -p /etc/containerd
+    if [ ! -s /etc/containerd/config.toml ]; then
+        containerd config default > /etc/containerd/config.toml
+    fi
+    sed -i 's/SystemdCgroup = false/SystemdCgroup = true/' /etc/containerd/config.toml
+    enable_service containerd
+
+    # 6. Install Kubernetes packages from official pkgs.k8s.io repos where applicable
+    case "$PKG_MGR" in
+        apt)
+            mkdir -p -m 755 /etc/apt/keyrings
+            curl -fsSL "https://pkgs.k8s.io/core:/stable:/${K8S_VERSION}/deb/Release.key" \
+                | gpg --dearmor --yes -o /etc/apt/keyrings/kubernetes-apt-keyring.gpg
+            echo "deb [signed-by=/etc/apt/keyrings/kubernetes-apt-keyring.gpg] https://pkgs.k8s.io/core:/stable:/${K8S_VERSION}/deb/ /" \
+                > /etc/apt/sources.list.d/kubernetes.list
+            apt-get update -y
+            pkg_install "${k8s_pkgs[@]}"
+            apt-mark hold "${k8s_pkgs[@]}"
+            ;;
+        dnf|yum)
+            cat <<EOF > /etc/yum.repos.d/kubernetes.repo
+[kubernetes]
+name=Kubernetes
+baseurl=https://pkgs.k8s.io/core:/stable:/${K8S_VERSION}/rpm/
+enabled=1
+gpgcheck=1
+gpgkey=https://pkgs.k8s.io/core:/stable:/${K8S_VERSION}/rpm/repodata/repomd.xml.key
+EOF
+            pkg_install "${k8s_pkgs[@]}"
+            ;;
+        pacman)
+            pkg_install "${k8s_pkgs[@]}"
+            ;;
+        zypper|apk)
+            pkg_install "${k8s_pkgs[@]}" || echo "Warning: Kubernetes packages may require enabling extra repos on ${DISTRO_ID} (e.g. Alpine testing or openSUSE containers repo)."
+            ;;
+    esac
+
+    enable_service kubelet false
+
+    if [ "$role" = "control-plane" ]; then
+        echo "Kubernetes control plane packages ready (kubeadm init will run at the end of setup)."
+        echo "Ensure firewall allows TCP ports: 6443, 2379-2380, 10250, 10259, 10257."
+    else
+        echo "Kubernetes worker node ready. Join cluster with: sudo kubeadm join <CONTROL_PLANE_IP>:6443 --token <TOKEN> --discovery-token-ca-cert-hash <HASH>"
+        echo "Ensure firewall allows TCP ports: 10250, 30000-32767."
+    fi
+}
+
+init_k8s_control_plane() {
+    [ "$install_type" != "6" ] && return 0
+
+    local user_group join_file
+    user_group="$(id -gn "$target_user")"
+    join_file="${target_home}/k8s-join-command"
+
+    if [ ! -f /etc/kubernetes/admin.conf ]; then
+        echo "Initializing Kubernetes control plane..."
+        if ! kubeadm init --pod-network-cidr=10.244.0.0/16; then
+            echo "Warning: kubeadm init failed. Fix any preflight issues and run 'sudo kubeadm init' manually."
+            return 0
+        fi
+    fi
+
+    mkdir -p "${target_home}/.kube"
+    cp -f /etc/kubernetes/admin.conf "${target_home}/.kube/config"
+    chown -R "${target_user}:${user_group}" "${target_home}/.kube"
+
+    kubeadm token create --print-join-command > "$join_file"
+    chmod 600 "$join_file"
+    chown "${target_user}:${user_group}" "$join_file"
+    echo "Kubernetes worker join command saved to ${join_file}."
+    echo "Next: install a CNI plugin (e.g. Flannel or Calico) so nodes become Ready."
+}
+
 install_role_packages() {
     case "$install_type" in
         0)   echo "Update-only mode selected; skipping role-specific packages." ;;
-        1)   pkg_install arp-scan ;;
-        2)   pkg_install openvpn arp-scan ;;
+        1)   echo "Headless server mode selected; base packages installed." ;;
+        2)   pkg_install openvpn ;;
         3|4) install_i3_desktop ;;
         5)   pkg_install openvpn ;;
+        6)   install_k8s_node "control-plane" ;;
+        7)   install_k8s_node "worker" ;;
     esac
 }
 
@@ -474,6 +611,7 @@ main() {
     pkg_cleanup
     write_and_send_host_info
     configure_tailscale
+    init_k8s_control_plane
     finish_setup
 }
 

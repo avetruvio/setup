@@ -21,7 +21,7 @@ An equivalent Ansible playbook is also available in [playbook.yml](playbook.yml)
 ```bash
 ansible-playbook -i "host," playbook.yml -e "target_user=myuser install_type=1 install_tailscale=true tailscale_authkey=tskey-... github_keys_user=myghuser do_reboot=false"
 ```
-Each managed host's `host-ini-info` is automatically fetched back to `./host-configs/<host>-host-ini-info` on the computer running the playbook (override with `-e host_info_dest=/path`).
+Each managed host's `host-ini-info` (and `k8s-join-command` for mode `6`) is automatically fetched back to `./host-configs/` on the computer running the playbook (override with `-e host_info_dest=/path`).
 
 ### Supported Package Managers
 Automatically detects the distro via `/etc/os-release` and selects the matching package manager:
@@ -32,13 +32,15 @@ Automatically detects the distro via `/etc/os-release` and selects the matching 
 - `apk` (Alpine — requires `bash` pre-installed; automatically enables the `community` repo in `/etc/apk/repositories`)
 
 ### Install Modes
-All modes install base essentials (`openssh-server`/`openssh`, `sudo`, `tmux`, `wget`, `git`, `curl`, `vim`, `htop`, and `fastfetch` where available), Ubuntu-only extras (`software-properties-common`), and dotfiles. Enter `0`–`5` at the prompt, or press `?` to view the full package breakdown for each mode before choosing:
+All modes install base essentials (`openssh-server`/`openssh`, `sudo`, `tmux`, `wget`, `git`, `curl`, `vim`, `htop`, and `fastfetch` where available), Ubuntu-only extras (`software-properties-common`), and dotfiles. Enter `0`–`7` at the prompt, or press `?` to view the full package breakdown for each mode before choosing:
 - `0` — Update only (no role-specific packages)
-- `1` — Headless server (`arp-scan`)
-- `2` — VPN headless server (`openvpn`, `arp-scan`)
+- `1` — Headless server (base essentials + dotfiles)
+- `2` — VPN headless server (`openvpn`)
 - `3` — Netbook (`i3`/`i3wm`, `i3lock`, `lightdm`, `lightdm-gtk-greeter`, `cool-retro-term` [non-Alpine; best-effort on RHEL-family], `picom`/`compton`, `xscreensaver`)
 - `4` — Desktop (same `i3` desktop stack)
 - `5` — VPS (`openvpn`)
+- `6` — Kubernetes control plane (disables swap, loads `overlay`/`br_netfilter`, sets CRI sysctl, configures `containerd` with `SystemdCgroup = true`, installs `kubelet`, `kubeadm`, `kubectl` from `pkgs.k8s.io` `v1.31` on `apt`/`dnf`/`yum` or Arch `extra`, runs `kubeadm init`, configures `~/.kube/config`, and saves the worker join command to `~/k8s-join-command`; Alpine/openSUSE require enabling `testing`/containers repos)
+- `7` — Kubernetes worker node (same node prep + `containerd` + `kubelet` and `kubeadm`)
 
 ### Tailscale
 If you opt to install Tailscale, the script prompts for an optional Tailscale auth key at the start and runs `tailscale up --authkey=...` at the end of setup (leave the key blank to authenticate manually later with `sudo tailscale up`).
