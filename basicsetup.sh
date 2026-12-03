@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-SCRIPT_PATH="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/$(basename "${BASH_SOURCE[0]}")"
+SCRIPT_PATH="$(cd "$(dirname "${BASH_SOURCE[0]}")" || exit 1; pwd)/$(basename "${BASH_SOURCE[0]}")"
 DOTFILES_REPO="https://github.com/avetruvio/config.git"
 K8S_VERSION="v1.31"
 LOG_FILE="/var/log/basicsetup.log"
@@ -369,7 +369,8 @@ EOF
     # 6. Install Kubernetes packages from official pkgs.k8s.io repos where applicable
     case "$PKG_MGR" in
         apt)
-            mkdir -p -m 755 /etc/apt/keyrings
+            mkdir -p /etc/apt/keyrings
+            chmod 755 /etc/apt/keyrings
             curl -fsSL "https://pkgs.k8s.io/core:/stable:/${K8S_VERSION}/deb/Release.key" \
                 | gpg --dearmor --yes -o /etc/apt/keyrings/kubernetes-apt-keyring.gpg
             echo "deb [signed-by=/etc/apt/keyrings/kubernetes-apt-keyring.gpg] https://pkgs.k8s.io/core:/stable:/${K8S_VERSION}/deb/ /" \

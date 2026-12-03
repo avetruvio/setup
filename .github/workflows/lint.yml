@@ -14,9 +14,7 @@ jobs:
       - name: Check Bash syntax
         run: bash -n basicsetup.sh
       - name: Run ShellCheck
-        uses: ludeeus/action-shellcheck@master
-        with:
-          scandir: .
+        run: shellcheck basicsetup.sh
       - name: Check Ansible playbook syntax
         run: |
           pip install --quiet ansible-core
