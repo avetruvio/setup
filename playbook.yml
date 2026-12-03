@@ -11,7 +11,7 @@
     github_keys_user: ""
     do_reboot: false
     dotfiles_repo: "https://github.com/avetruvio/config.git"
-    k8s_version: "v1.31"
+    k8s_version: ""
     host_info_dest: "./host-configs"
 
   tasks:
@@ -186,6 +186,19 @@
     - name: Prepare and install Kubernetes node (modes 6 & 7)
       when: install_type | string in ["6", "7"]
       block:
+        - name: Resolve latest stable Kubernetes minor version
+          ansible.builtin.uri:
+            url: https://dl.k8s.io/release/stable.txt
+            return_content: true
+          register: k8s_stable_resp
+          when: k8s_version | length == 0
+          ignore_errors: true
+
+        - name: Set k8s_version fact
+          ansible.builtin.set_fact:
+            k8s_version: "{{ (k8s_stable_resp.content | trim | regex_replace('^(v[0-9]+\\.[0-9]+).*', '\\1')) if (k8s_stable_resp is defined and k8s_stable_resp is succeeded) else 'v1.34' }}"
+          when: k8s_version | length == 0
+
         - name: Disable swap immediately
           ansible.builtin.command: swapoff -a
           changed_when: false
@@ -367,12 +380,13 @@
                 owner: "{{ target_user }}"
                 mode: "0600"
 
-            - name: Generate and save kubeadm join command to target user home
+            - name: Generate and save kubeadm join script to target user home
               ansible.builtin.shell: |
                 set -eu
-                join_file="{{ target_home }}/k8s-join-command"
-                kubeadm token create --print-join-command > "$join_file"
-                chmod 600 "$join_file"
+                join_file="{{ target_home }}/k8s-join-command.sh"
+                join_cmd="$(kubeadm token create --print-join-command)"
+                printf '%s\n' '#!/usr/bin/env bash' 'set -euo pipefail' "$join_cmd" > "$join_file"
+                chmod 700 "$join_file"
                 chown "{{ target_user }}:$(id -gn {{ target_user }})" "$join_file"
               changed_when: true
 
@@ -504,10 +518,10 @@
         dest: "{{ host_info_dest }}/{{ inventory_hostname }}-host-ini-info"
         flat: true
 
-    - name: Fetch k8s-join-command to the Ansible control machine (mode 6)
+    - name: Fetch k8s-join-command.sh to the Ansible control machine (mode 6)
       ansible.builtin.fetch:
-        src: "{{ target_home }}/k8s-join-command"
-        dest: "{{ host_info_dest }}/{{ inventory_hostname }}-k8s-join-command"
+        src: "{{ target_home }}/k8s-join-command.sh"
+        dest: "{{ host_info_dest }}/{{ inventory_hostname }}-k8s-join-command.sh"
         flat: true
       when: install_type | string == "6"
       ignore_errors: true

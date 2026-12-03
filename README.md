@@ -14,14 +14,14 @@ Unattended / CLI flags (e.g. for `cloud-init` or automation):
 ```bash
 sudo ./basicsetup.sh -u myuser -t 1 --tailscale --tailscale-key tskey-... --no-reboot -y
 ```
-Run `./basicsetup.sh --help` for all flags (`-u/--user` [defaults to the invoking user], `-t/--type`, `--tailscale`, `--no-tailscale`, `--tailscale-key`, `--github-keys`, `--reboot`, `--no-reboot`, `--scp-dest`, `-y/--yes`).
+Run `./basicsetup.sh --help` for all flags (`-u/--user` [defaults to the invoking user], `-t/--type`, `--tailscale`, `--no-tailscale`, `--tailscale-key`, `--github-keys`, `--k8s-version`, `--reboot`, `--no-reboot`, `--scp-dest`, `-y/--yes`).
 
 ### Ansible Playbook
 An equivalent Ansible playbook is also available in [playbook.yml](playbook.yml):
 ```bash
 ansible-playbook -i "host," playbook.yml -e "target_user=myuser install_type=1 install_tailscale=true tailscale_authkey=tskey-... github_keys_user=myghuser do_reboot=false"
 ```
-Each managed host's `host-ini-info` (and `k8s-join-command` for mode `6`) is automatically fetched back to `./host-configs/` on the computer running the playbook (override with `-e host_info_dest=/path`).
+Each managed host's `host-ini-info` (and executable `k8s-join-command.sh` for mode `6`) is automatically fetched back to `./host-configs/` on the computer running the playbook (override with `-e host_info_dest=/path`).
 
 ### Supported Package Managers
 Automatically detects the distro via `/etc/os-release` and selects the matching package manager:
@@ -39,7 +39,7 @@ All modes install base essentials (`openssh-server`/`openssh`, `sudo`, `tmux`, `
 - `3` — Netbook (`i3`/`i3wm`, `i3lock`, `lightdm`, `lightdm-gtk-greeter`, `cool-retro-term` [non-Alpine; best-effort on RHEL-family], `picom`/`compton`, `xscreensaver`)
 - `4` — Desktop (same `i3` desktop stack)
 - `5` — VPS (`openvpn`)
-- `6` — Kubernetes control plane (disables swap, loads `overlay`/`br_netfilter`, sets CRI sysctl, configures `containerd` with `SystemdCgroup = true`, installs `kubelet`, `kubeadm`, `kubectl` from `pkgs.k8s.io` `v1.31` on `apt`/`dnf`/`yum` or Arch `extra`, runs `kubeadm init`, configures `~/.kube/config`, and saves the worker join command to `~/k8s-join-command`; Alpine/openSUSE require enabling `testing`/containers repos)
+- `6` — Kubernetes control plane (disables swap, loads `overlay`/`br_netfilter`, sets CRI sysctl, configures `containerd` with `SystemdCgroup = true`, installs `kubelet`, `kubeadm`, `kubectl` from `pkgs.k8s.io` [auto-detecting the latest stable minor release, or override with `--k8s-version`] on `apt`/`dnf`/`yum` or Arch `extra`, runs `kubeadm init`, configures `~/.kube/config`, and saves the executable worker join script to `~/k8s-join-command.sh`; Alpine/openSUSE require enabling `testing`/containers repos)
 - `7` — Kubernetes worker node (same node prep + `containerd` + `kubelet` and `kubeadm`)
 
 ### Tailscale

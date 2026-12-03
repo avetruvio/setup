@@ -3,7 +3,7 @@ set -euo pipefail
 
 SCRIPT_PATH="$(cd "$(dirname "${BASH_SOURCE[0]}")" || exit 1; pwd)/$(basename "${BASH_SOURCE[0]}")"
 DOTFILES_REPO="https://github.com/avetruvio/config.git"
-K8S_VERSION="v1.31"
+K8S_VERSION="${K8S_VERSION:-}"
 LOG_FILE="/var/log/basicsetup.log"
 
 # Defaults / CLI state
@@ -30,6 +30,7 @@ Options:
       --no-tailscale       Skip Tailscale installation
       --tailscale-key KEY  Tailscale auth key (implies --tailscale)
       --github-keys USER   Import public SSH keys from github.com/USER.keys
+      --k8s-version VER    Kubernetes minor version (e.g. v1.34; default: latest stable)
       --reboot             Reboot upon completion
       --no-reboot          Do not reboot upon completion
       --scp-dest DEST      SCP host-ini-info to DEST (e.g. user@host:/path/)
@@ -47,6 +48,7 @@ parse_args() {
             --no-tailscale)     install_tailscale="n"; shift ;;
             --tailscale-key)    install_tailscale="y"; tailscale_authkey="${2:?Missing argument for $1}"; shift 2 ;;
             --github-keys)      github_keys_user="${2:?Missing argument for $1}"; shift 2 ;;
+            --k8s-version)      K8S_VERSION="${2:?Missing argument for $1}"; shift 2 ;;
             --reboot)           do_reboot="y"; shift ;;
             --no-reboot)        do_reboot="n"; shift ;;
             --scp-dest)         scp_dest="${2:?Missing argument for $1}"; shift 2 ;;
@@ -308,9 +310,15 @@ install_i3_desktop() {
 install_k8s_node() {
     local role="$1"
     local k8s_pkgs=(kubelet kubeadm)
+    local k8s_ver="$K8S_VERSION"
     [ "$role" = "control-plane" ] && k8s_pkgs+=(kubectl)
 
-    echo "Preparing Kubernetes (${role}) node prerequisites..."
+    if [ -z "$k8s_ver" ]; then
+        k8s_ver="$(curl -fsSL https://dl.k8s.io/release/stable.txt 2>/dev/null | sed -E 's/^(v[0-9]+\.[0-9]+).*/\1/' || true)"
+        k8s_ver="${k8s_ver:-v1.34}"
+    fi
+
+    echo "Preparing Kubernetes (${role}, ${k8s_ver}) node prerequisites..."
 
     # 1. Disable swap
     swapoff -a || true
@@ -371,9 +379,9 @@ EOF
         apt)
             mkdir -p /etc/apt/keyrings
             chmod 755 /etc/apt/keyrings
-            curl -fsSL "https://pkgs.k8s.io/core:/stable:/${K8S_VERSION}/deb/Release.key" \
+            curl -fsSL "https://pkgs.k8s.io/core:/stable:/${k8s_ver}/deb/Release.key" \
                 | gpg --dearmor --yes -o /etc/apt/keyrings/kubernetes-apt-keyring.gpg
-            echo "deb [signed-by=/etc/apt/keyrings/kubernetes-apt-keyring.gpg] https://pkgs.k8s.io/core:/stable:/${K8S_VERSION}/deb/ /" \
+            echo "deb [signed-by=/etc/apt/keyrings/kubernetes-apt-keyring.gpg] https://pkgs.k8s.io/core:/stable:/${k8s_ver}/deb/ /" \
                 > /etc/apt/sources.list.d/kubernetes.list
             apt-get update -y
             pkg_install "${k8s_pkgs[@]}"
@@ -383,10 +391,10 @@ EOF
             cat <<EOF > /etc/yum.repos.d/kubernetes.repo
 [kubernetes]
 name=Kubernetes
-baseurl=https://pkgs.k8s.io/core:/stable:/${K8S_VERSION}/rpm/
+baseurl=https://pkgs.k8s.io/core:/stable:/${k8s_ver}/rpm/
 enabled=1
 gpgcheck=1
-gpgkey=https://pkgs.k8s.io/core:/stable:/${K8S_VERSION}/rpm/repodata/repomd.xml.key
+gpgkey=https://pkgs.k8s.io/core:/stable:/${k8s_ver}/rpm/repodata/repomd.xml.key
 EOF
             pkg_install "${k8s_pkgs[@]}"
             ;;
@@ -412,9 +420,9 @@ EOF
 init_k8s_control_plane() {
     [ "$install_type" != "6" ] && return 0
 
-    local user_group join_file
+    local user_group join_file join_cmd
     user_group="$(id -gn "$target_user")"
-    join_file="${target_home}/k8s-join-command"
+    join_file="${target_home}/k8s-join-command.sh"
 
     if [ ! -f /etc/kubernetes/admin.conf ]; then
         echo "Initializing Kubernetes control plane..."
@@ -428,10 +436,15 @@ init_k8s_control_plane() {
     cp -f /etc/kubernetes/admin.conf "${target_home}/.kube/config"
     chown -R "${target_user}:${user_group}" "${target_home}/.kube"
 
-    kubeadm token create --print-join-command > "$join_file"
-    chmod 600 "$join_file"
+    join_cmd="$(kubeadm token create --print-join-command)"
+    cat <<EOF > "$join_file"
+#!/usr/bin/env bash
+set -euo pipefail
+${join_cmd}
+EOF
+    chmod 700 "$join_file"
     chown "${target_user}:${user_group}" "$join_file"
-    echo "Kubernetes worker join command saved to ${join_file}."
+    echo "Kubernetes worker join script saved to ${join_file}."
     echo "Next: install a CNI plugin (e.g. Flannel or Calico) so nodes become Ready."
 }
 
