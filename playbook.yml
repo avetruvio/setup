@@ -31,6 +31,15 @@
         replace: '\1'
       when: ansible_pkg_mgr == "apk"
 
+    - name: Remove stale Kubernetes repo files before initial cache update (modes 6 & 7)
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: absent
+      loop:
+        - /etc/apt/sources.list.d/kubernetes.list
+        - /etc/yum.repos.d/kubernetes.repo
+      when: install_type | string in ["6", "7"]
+
     - name: Update and upgrade apt packages
       ansible.builtin.apt:
         update_cache: true

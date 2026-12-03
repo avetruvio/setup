@@ -607,6 +607,9 @@ main() {
     prompt_inputs
 
     echo "Beginning setup, please stand by..."
+    if [ "$install_type" = "6" ] || [ "$install_type" = "7" ]; then
+        rm -f /etc/apt/sources.list.d/kubernetes.list /etc/yum.repos.d/kubernetes.repo
+    fi
     pkg_update
     install_base_packages
     install_role_packages
